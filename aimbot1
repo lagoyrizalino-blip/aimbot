@@ -1,0 +1,2198 @@
+-- ============================================================================
+-- CIV — Tactical Aim Assist (Roblox Studio, legitimate NPC/practice use)
+-- Full rewrite fixing Chams, Faction, Wall Check, Target Validation, UI.
+-- Preserves: AIMBOT toggle, Smoothness 0–100, FOV slider + circle,
+--            Team Check, Wall Check, AUTO/KEY, keybind, mobile hold,
+--            minimize/restore, color pickers, tab navigation.
+-- ============================================================================
+
+local Players              = game:GetService("Players")
+local RunService           = game:GetService("RunService")
+local UserInputService     = game:GetService("UserInputService")
+local ContextActionService = game:GetService("ContextActionService")
+local Workspace            = game:GetService("Workspace")
+local Lighting             = game:GetService("Lighting")
+local TweenService         = game:GetService("TweenService")
+local GuiService           = game:GetService("GuiService")
+
+local player    = Players.LocalPlayer
+local camera    = Workspace.CurrentCamera
+local UIS       = UserInputService
+local CAS       = ContextActionService
+local playerGui = player:WaitForChild("PlayerGui")
+
+-- ============================================================================
+-- Constants
+-- ============================================================================
+local MAX_RANGE           = 100000
+local AIM_DEADZONE_DEG    = 0.02
+local CAMERA_BIND_NAME    = "CivAimbotCamera_" .. tostring(math.random(1, 1e9))
+local PRIMARY_AIM_NAMES   = { "Head", "UpperTorso", "HumanoidRootPart" }
+local WALL_RAY_OFFSETS    = { Vector3.new(0, 0, 0), Vector3.new(0, 0.6, 0), Vector3.new(0, -0.6, 0) }
+
+local FOV_MIN_RADIUS  = 30
+local FOV_MAX_RADIUS  = 600
+local FOV_SNAP        = 5
+local fovRadius       = 100
+local fovColor        = Color3.fromRGB(245, 245, 245)
+local fovThickness    = 2
+local fovTransparency = 0
+local FOV_COLORS = {
+    Color3.fromRGB(245, 245, 245), Color3.fromRGB(205, 205, 205),
+    Color3.fromRGB(165, 165, 165), Color3.fromRGB(125, 125, 125),
+    Color3.fromRGB(90, 90, 90),    Color3.fromRGB(235, 235, 235),
+}
+local FOV_COLOR_NAMES = { "WHITE", "LIGHT GREY", "GREY", "DARK GREY", "CHARCOAL", "SILVER" }
+local fovColorIndex = 1
+
+local SMOOTHNESS = 0
+local SMOOTH_MIN_FRACTION = 0.02
+
+local CHAMS_COLORS = {
+    { name = "WHITE",      color = Color3.fromRGB(245, 245, 245) },
+    { name = "LIGHT GREY", color = Color3.fromRGB(210, 210, 210) },
+    { name = "GREY",       color = Color3.fromRGB(170, 170, 170) },
+    { name = "DARK GREY",  color = Color3.fromRGB(125, 125, 125) },
+    { name = "CHARCOAL",   color = Color3.fromRGB(85, 85, 85) },
+    { name = "SILVER",     color = Color3.fromRGB(225, 225, 225) },
+}
+local chamsColorIndex = 1
+local chamsColor = CHAMS_COLORS[1].color
+
+-- ============================================================================
+-- State
+-- ============================================================================
+local aimbotEnabled    = false
+local teamCheckEnabled = false
+local wallCheckEnabled = false
+local showFovEnabled   = false
+local chamsEnabled     = false
+
+local aimbotMode       = "AUTO"
+local boundInputType   = nil
+local boundKeyCode     = nil
+local keyHeld          = false
+local awaitingKeyBind  = false
+local activeNow        = false
+
+local target           = nil          -- BasePart
+local targetChar       = nil          -- Model
+local targetOwner      = nil          -- Player or nil (NPC)
+local targetScore      = math.huge
+
+local isMinimized      = false
+local lastMainPosition = UDim2.new(0.5, -150, 0.12, 0)
+local activeTab        = "AIMBOT"
+
+local equippedTool     = nil
+local charWatchers     = {}
+local teamPollConn     = nil
+local watchConn        = nil
+local watchTick        = 0
+
+local chamsHighlights = {}            -- [Model] = { hl = Highlight, sig = string }
+local playerConns     = {}            -- [Player] = { RBXScriptConnection, ... }
+local characterLifetimeConns = setmetatable({}, { __mode = "k" }) -- [Model] = connections
+local npcs            = {}            -- [Model] = true  (tracked NPC models)
+
+-- ============================================================================
+-- Hoisted forward declarations (all closures capture these upvalues)
+-- ============================================================================
+local refreshChams
+local clearAllChams
+local applyChamsFor
+local removeChamsFor
+local refreshFovVisual
+local updateTeamLabel
+local updateActiveState
+local setAimbotUI
+local setTeamUI
+local setWallUI
+local setFovUI
+local setChamsUI
+local setModeUI
+local switchTab
+local reacquireNow
+local resolveAimParts
+local isValidTarget
+local validateEntity
+local factionDecision
+local isAllowedByTeam
+local isConfirmedEnemy
+local getTeamStatus
+local resolveFaction
+local findBestTarget
+local clearTarget
+local startLoop
+local stopLoop
+local runFrame
+local refreshEquippedTool
+local disconnectCharWatchers
+local attachCharacterWatchers
+local bindPlayer
+
+-- ============================================================================
+-- Theme
+-- ============================================================================
+local THEME = {
+    BG        = Color3.fromRGB(0, 0, 0),
+    PANEL     = Color3.fromRGB(12, 12, 12),
+    CARD      = Color3.fromRGB(25, 25, 25),
+    BORDER_OUT= Color3.fromRGB(66, 66, 66),
+    BORDER_IN = Color3.fromRGB(0, 0, 0),
+    RAIL      = Color3.fromRGB(190, 42, 48),
+    GRIP_A    = Color3.fromRGB(12, 12, 12),
+    GRIP_B    = Color3.fromRGB(28, 28, 28),
+    TEXT      = Color3.fromRGB(255, 255, 255),
+    MUTED     = Color3.fromRGB(150, 150, 150),
+    OLIVE     = Color3.fromRGB(205, 49, 56),
+    OLIVE_DIM = Color3.fromRGB(130, 39, 45),
+    RED       = Color3.fromRGB(220, 48, 56),
+    RED_DIM   = Color3.fromRGB(72, 20, 24),
+    AMBER     = Color3.fromRGB(226, 180, 83),
+    AMBER_DIM = Color3.fromRGB(145, 111, 53),
+    SAFE      = Color3.fromRGB(224, 226, 231),
+}
+
+-- ============================================================================
+-- GUI helpers
+-- ============================================================================
+local function getParent()
+    local ok, hui = pcall(function() return gethui and gethui() end)
+    if ok and hui then return hui end
+    local ok2, core = pcall(function() return game:GetService("CoreGui") end)
+    if ok2 and core then return core end
+    return playerGui
+end
+
+local function tween(inst, props, dur, style, dir)
+    local t = TweenService:Create(inst, TweenInfo.new(dur or 0.15, style or Enum.EasingStyle.Quint, dir or Enum.EasingDirection.Out), props)
+    t:Play()
+    return t
+end
+
+local function addCorner(inst, r)
+    local c = Instance.new("UICorner", inst)
+    c.CornerRadius = UDim.new(0, r or 8)
+    return c
+end
+
+local function addStroke(inst, color, thickness, transparency)
+    local s = Instance.new("UIStroke", inst)
+    s.Color = color or THEME.BORDER_OUT
+    s.Thickness = thickness or 1
+    s.Transparency = transparency or 0
+    s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    return s
+end
+
+local function doubleStroke(inst)
+    local s1 = addStroke(inst, THEME.BORDER_IN, 1.5)
+    s1.ZIndex = 0
+    local s2 = addStroke(inst, THEME.BORDER_OUT, 1)
+    s2.ZIndex = 0
+    return s1, s2
+end
+
+-- ============================================================================
+-- Clean previous instances
+-- ============================================================================
+for _, name in ipairs({ "CivAimbotGui", "CivAimbotFovGui" }) do
+    local old = getParent():FindFirstChild(name)
+    if old then old:Destroy() end
+end
+
+-- ============================================================================
+-- FOV circle
+-- ============================================================================
+local fovGui = Instance.new("ScreenGui")
+fovGui.Name = "CivAimbotFovGui"
+fovGui.ResetOnSpawn = false
+fovGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+fovGui.IgnoreGuiInset = true
+fovGui.DisplayOrder = 500
+fovGui.Parent = getParent()
+
+local fovFrame = Instance.new("Frame")
+fovFrame.Name = "FovCircle"
+fovFrame.AnchorPoint = Vector2.new(0.5, 0.5)
+fovFrame.Position = UDim2.new(0.5, 0, 0.5, 0)
+fovFrame.Size = UDim2.new(0, fovRadius * 2, 0, fovRadius * 2)
+fovFrame.BackgroundTransparency = 1
+fovFrame.BorderSizePixel = 0
+fovFrame.Active = false
+fovFrame.Visible = false
+fovFrame.Parent = fovGui
+addCorner(fovFrame, 9999)
+local fovStroke = addStroke(fovFrame, fovColor, fovThickness, fovTransparency)
+
+refreshFovVisual = function()
+    fovFrame.Size = UDim2.new(0, fovRadius * 2, 0, fovRadius * 2)
+    fovStroke.Color = fovColor
+    fovStroke.Thickness = fovThickness
+    fovStroke.Transparency = fovTransparency
+    fovFrame.Visible = showFovEnabled
+end
+
+camera:GetPropertyChangedSignal("ViewportSize"):Connect(function()
+    fovFrame.Position = UDim2.new(0.5, 0, 0.5, 0)
+end)
+
+-- ============================================================================
+-- Main GUI (responsive)
+-- ============================================================================
+local gui = Instance.new("ScreenGui")
+gui.Name = "CivAimbotGui"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.IgnoreGuiInset = true
+gui.DisplayOrder = 999
+gui.Parent = getParent()
+
+local inset = GuiService:GetGuiInset()
+
+local function layoutSize()
+    local vp = camera.ViewportSize
+    local availW = math.max(240, vp.X - 16)
+    local availH = math.max(260, vp.Y - inset.Y - 16)
+
+    -- Larger on desktop, fluid on phones and small windows.
+    local w = math.min(430, availW)
+    local h = math.min(640, availH)
+    return w, h
+end
+local panelW, panelH = layoutSize()
+lastMainPosition = UDim2.new(0, math.max(4, math.floor((camera.ViewportSize.X - panelW) / 2)), 0, math.max(inset.Y + 4, math.floor((camera.ViewportSize.Y - panelH) / 2)))
+
+local main = Instance.new("Frame")
+main.Name = "MainPanel"
+main.Size = UDim2.new(0, 0, 0, 0)
+main.Position = lastMainPosition
+main.BackgroundColor3 = THEME.BG
+main.BorderSizePixel = 0
+main.Active = true
+main.ClipsDescendants = true
+main.Parent = gui
+addCorner(main, 13)
+doubleStroke(main)
+local panelGradient = Instance.new("UIGradient")
+panelGradient.Color = ColorSequence.new({
+    ColorSequenceKeypoint.new(0, THEME.PANEL),
+    ColorSequenceKeypoint.new(0.48, THEME.BG),
+    ColorSequenceKeypoint.new(1, THEME.PANEL),
+})
+panelGradient.Rotation = 90
+panelGradient.Parent = main
+tween(main, { Size = UDim2.new(0, panelW, 0, panelH) }, 0.22)
+
+-- Header
+local header = Instance.new("Frame")
+header.Name = "Header"
+header.Size = UDim2.new(1, 0, 0, 54)
+header.BackgroundColor3 = THEME.PANEL
+header.BorderSizePixel = 0
+header.Active = true
+header.Parent = main
+local headerGradient = Instance.new("UIGradient")
+headerGradient.Color = ColorSequence.new({
+    ColorSequenceKeypoint.new(0, THEME.PANEL),
+    ColorSequenceKeypoint.new(0.72, THEME.CARD),
+    ColorSequenceKeypoint.new(1, THEME.PANEL),
+})
+headerGradient.Rotation = 0
+headerGradient.Parent = header
+
+local rail = Instance.new("Frame")
+rail.Size = UDim2.new(1, 0, 0, 4)
+rail.BackgroundColor3 = THEME.RAIL
+rail.BorderSizePixel = 0
+rail.Parent = header
+for i = 1, 3 do
+    local t = Instance.new("Frame")
+    t.Size = UDim2.new(0, 4, 0, 2)
+    t.Position = UDim2.new(0, 12 + (i - 1) * 7, 0, 0)
+    t.BackgroundColor3 = THEME.MUTED
+    t.BorderSizePixel = 0
+    t.Parent = rail
+end
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -140, 0, 25)
+title.Position = UDim2.new(0, 16, 0, 5)
+title.BackgroundTransparency = 1
+title.Text = "CIV  /  CONTROL PANEL"
+title.TextColor3 = THEME.TEXT
+title.Font = Enum.Font.GothamBold
+title.TextSize = 16
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Parent = header
+
+local subtitle = Instance.new("TextLabel")
+subtitle.Size = UDim2.new(1, -140, 0, 13)
+subtitle.Position = UDim2.new(0, 17, 0, 31)
+subtitle.BackgroundTransparency = 1
+subtitle.Text = "TACTICAL INTERFACE  •  SYSTEM READY"
+subtitle.TextColor3 = THEME.MUTED
+subtitle.Font = Enum.Font.GothamMedium
+subtitle.TextSize = 9
+subtitle.TextXAlignment = Enum.TextXAlignment.Left
+subtitle.Parent = header
+
+local livePill = Instance.new("TextLabel")
+livePill.Size = UDim2.new(0, 84, 0, 22)
+livePill.Position = UDim2.new(1, -124, 0, 16)
+livePill.BackgroundColor3 = THEME.CARD
+livePill.Text = "●  READY"
+livePill.TextColor3 = THEME.AMBER
+livePill.Font = Enum.Font.GothamBold
+livePill.TextSize = 9
+livePill.Parent = header
+addCorner(livePill, 11)
+addStroke(livePill, THEME.AMBER_DIM, 1, 0.15)
+
+local armedDot = Instance.new("Frame")
+armedDot.Size = UDim2.new(0, 7, 0, 7)
+armedDot.Position = UDim2.new(1, -58, 0, 27)
+armedDot.BackgroundColor3 = THEME.RED
+armedDot.BorderSizePixel = 0
+armedDot.Visible = false
+armedDot.Parent = header
+addCorner(armedDot, 9999)
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.new(0, 22, 0, 22)
+closeBtn.Position = UDim2.new(1, -34, 0, 16)
+closeBtn.BackgroundColor3 = THEME.CARD
+closeBtn.TextColor3 = THEME.MUTED
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 13
+closeBtn.Text = "–"
+closeBtn.AutoButtonColor = false
+closeBtn.ZIndex = 10
+closeBtn.Parent = header
+addCorner(closeBtn, 6)
+addStroke(closeBtn, THEME.BORDER_OUT, 1)
+
+-- Drag only starts on the header, and only outside the close button rect.
+local HEADER_DRAG_START = 0 -- entire header is draggable except the minimize button
+
+-- Tab bar
+local tabBar = Instance.new("Frame")
+tabBar.Size = UDim2.new(1, -24, 0, 36)
+tabBar.Position = UDim2.new(0, 12, 0, 62)
+tabBar.BackgroundTransparency = 1
+tabBar.Parent = main
+
+local tabNames = { "AIMBOT", "VISUALS", "SETTINGS" }
+local tabButtons = {}
+local tabUnderline = Instance.new("Frame")
+tabUnderline.Size = UDim2.new(1 / 3, -8, 0, 3)
+tabUnderline.Position = UDim2.new(0, 4, 1, -1)
+tabUnderline.BackgroundColor3 = THEME.AMBER
+tabUnderline.BorderSizePixel = 0
+tabUnderline.Parent = tabBar
+addCorner(tabUnderline, 2)
+for i, name in ipairs(tabNames) do
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new((1 / #tabNames), -2, 1, 0)
+    b.Position = UDim2.new((i - 1) / #tabNames, 0, 0, 0)
+    b.BackgroundColor3 = THEME.CARD
+    b.BackgroundTransparency = 0.55
+    b.TextColor3 = THEME.MUTED
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 11
+    b.Text = name
+    b.AutoButtonColor = false
+    b.Parent = tabBar
+    addCorner(b, 7)
+    local tabStroke = addStroke(b, THEME.BORDER_OUT, 1, 1)
+    b.MouseEnter:Connect(function()
+        if activeTab ~= name then
+            tween(b, { BackgroundTransparency = 0.45 }, 0.1)
+        end
+    end)
+    b.MouseLeave:Connect(function()
+        if activeTab ~= name then
+            tween(b, { BackgroundTransparency = 1 }, 0.1)
+        end
+    end)
+    tabButtons[name] = b
+end
+
+-- Content area (scrolling)
+local content = Instance.new("ScrollingFrame")
+content.Size = UDim2.new(1, -24, 1, -132)
+content.Position = UDim2.new(0, 12, 0, 108)
+content.BackgroundTransparency = 1
+content.BorderSizePixel = 0
+content.ScrollBarThickness = 5
+content.ScrollBarImageColor3 = THEME.OLIVE_DIM
+content.ScrollBarImageTransparency = 0.5
+content.CanvasSize = UDim2.new(0, 0, 0, 0)
+content.AutomaticCanvasSize = Enum.AutomaticSize.Y
+content.ScrollingDirection = Enum.ScrollingDirection.Y
+content.ClipsDescendants = true
+content.Parent = main
+
+-- Grip texture strip
+local grip = Instance.new("Frame")
+grip.Size = UDim2.new(1, 0, 0, 10)
+grip.Position = UDim2.new(0, 0, 1, -10)
+grip.BackgroundColor3 = THEME.BG
+grip.BorderSizePixel = 0
+grip.Parent = main
+local gripAccent = Instance.new("Frame")
+gripAccent.Size = UDim2.new(1, 0, 0, 1)
+gripAccent.Position = UDim2.new(0, 0, 0, 0)
+gripAccent.BackgroundColor3 = THEME.RED_DIM
+gripAccent.BorderSizePixel = 0
+gripAccent.Parent = grip
+for i = 1, 8 do
+    local g = Instance.new("Frame")
+    g.Size = UDim2.new(0, 20, 1, 0)
+    g.Position = UDim2.new(0, (i - 1) * 38 + 6, 0, 0)
+    g.BackgroundColor3 = (i % 2 == 0) and THEME.GRIP_A or THEME.GRIP_B
+    g.BorderSizePixel = 0
+    g.Parent = grip
+end
+
+-- ============================================================================
+-- Tab panels
+-- ============================================================================
+local function makeTabGroup()
+    local g = Instance.new("CanvasGroup")
+    g.Size = UDim2.new(1, 0, 0, 0)
+    g.AutomaticSize = Enum.AutomaticSize.Y
+    g.BackgroundTransparency = 1
+    g.Parent = content
+    return g
+end
+local tabAimbot   = makeTabGroup()
+local tabVisuals  = makeTabGroup()
+tabVisuals.Visible = false
+local tabSettings = makeTabGroup()
+tabSettings.Visible = false
+
+local function sectionLabel(parent, text, y)
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, 0, 0, 16)
+    lbl.Position = UDim2.new(0, 2, 0, y)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = text
+    lbl.TextColor3 = THEME.AMBER
+    lbl.Font = Enum.Font.GothamBold
+    lbl.TextSize = 11
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = parent
+    local marker = Instance.new("Frame")
+    marker.Size = UDim2.new(0, 3, 0, 9)
+    marker.Position = UDim2.new(0, -8, 0, 2)
+    marker.BackgroundColor3 = THEME.RAIL
+    marker.BorderSizePixel = 0
+    marker.Parent = lbl
+    lbl.Position = UDim2.new(0, 8, 0, y)
+    lbl.Size = UDim2.new(1, -8, 0, 14)
+    return lbl
+end
+
+-- ---- Toggle ----
+local function makeToggle(parent, y, label, initial, accentOn)
+    accentOn = accentOn or THEME.OLIVE
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, 0, 0, 58)
+    row.Position = UDim2.new(0, 0, 0, y)
+    row.BackgroundColor3 = THEME.CARD
+    row.BorderSizePixel = 0
+    row.Parent = parent
+    addCorner(row, 9)
+    addStroke(row, THEME.BORDER_OUT, 1, 0.12)
+
+    local rowGradient = Instance.new("UIGradient")
+    rowGradient.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, THEME.CARD),
+        ColorSequenceKeypoint.new(1, THEME.PANEL),
+    })
+    rowGradient.Rotation = 0
+    rowGradient.Parent = row
+
+    local accentBar = Instance.new("Frame")
+    accentBar.Size = UDim2.new(0, 3, 1, -18)
+    accentBar.Position = UDim2.new(0, 0, 0, 9)
+    accentBar.BackgroundColor3 = accentOn
+    accentBar.BorderSizePixel = 0
+    accentBar.Parent = row
+    addCorner(accentBar, 3)
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -94, 0, 22)
+    lbl.Position = UDim2.new(0, 15, 0, 8)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = label
+    lbl.TextColor3 = THEME.TEXT
+    lbl.Font = Enum.Font.GothamBold
+    lbl.TextSize = 13
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = row
+
+    local desc = Instance.new("TextLabel")
+    desc.Size = UDim2.new(1, -94, 0, 14)
+    desc.Position = UDim2.new(0, 15, 0, 33)
+    desc.BackgroundTransparency = 1
+    desc.Text = "CONTROL MODULE  /  " .. string.upper(label)
+    desc.TextColor3 = THEME.MUTED
+    desc.Font = Enum.Font.GothamMedium
+    desc.TextSize = 9
+    desc.TextXAlignment = Enum.TextXAlignment.Left
+    desc.Parent = row
+
+    local track = Instance.new("Frame")
+    track.Size = UDim2.new(0, 68, 0, 32)
+    track.Position = UDim2.new(1, -82, 0.5, -16)
+    track.BackgroundColor3 = THEME.BG
+    track.BorderSizePixel = 0
+    track.Parent = row
+    addCorner(track, 9999)
+    local trackStroke = addStroke(track, THEME.BORDER_OUT, 1)
+
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.new(0, 20, 0, 20)
+    knob.Position = UDim2.new(0, 5, 0.5, -10)
+    knob.BackgroundColor3 = THEME.MUTED
+    knob.BorderSizePixel = 0
+    knob.Parent = track
+    addCorner(knob, 9999)
+    addStroke(knob, THEME.BORDER_IN, 1)
+
+    local state = { on = initial, accent = accentOn }
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, 0, 1, 0)
+    btn.BackgroundTransparency = 1
+    btn.Text = ""
+    btn.AutoButtonColor = false
+    btn.ZIndex = 3
+    btn.Parent = row
+
+    local function apply()
+        if state.on then
+            tween(track, { BackgroundColor3 = THEME.RED_DIM }, 0.13)
+            tween(trackStroke, { Color = state.accent, Transparency = 0.05 }, 0.13)
+            tween(knob, { Position = UDim2.new(0, 25, 0.5, -10), BackgroundColor3 = THEME.AMBER }, 0.13)
+            tween(accentBar, { BackgroundColor3 = THEME.AMBER }, 0.13)
+        else
+            tween(track, { BackgroundColor3 = THEME.BG }, 0.13)
+            tween(trackStroke, { Color = THEME.BORDER_OUT, Transparency = 0 }, 0.13)
+            tween(knob, { Position = UDim2.new(0, 5, 0.5, -10), BackgroundColor3 = THEME.MUTED }, 0.13)
+            tween(accentBar, { BackgroundColor3 = state.accent }, 0.13)
+        end
+    end
+    apply()
+
+    btn.MouseEnter:Connect(function()
+        tween(row, { BackgroundColor3 = THEME.PANEL }, 0.1)
+        tween(rowGradient, { Offset = Vector2.new(0.08, 0) }, 0.12)
+    end)
+    btn.MouseLeave:Connect(function()
+        tween(row, { BackgroundColor3 = THEME.CARD }, 0.1)
+        tween(rowGradient, { Offset = Vector2.new(0, 0) }, 0.12)
+    end)
+
+    local clickCb = nil
+    btn.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+           or input.UserInputType == Enum.UserInputType.Touch then
+            state.on = not state.on
+            apply()
+            if clickCb then clickCb(state.on) end
+        end
+    end)
+
+    return {
+        set = function(v) state.on = v; apply() end,
+        get = function() return state.on end,
+        onClick = function(cb) clickCb = cb end,
+    }
+end
+
+-- ---- Slider ----
+local function makeSlider(parent, y, label, minV, maxV, initV, accent, onChanged)
+    accent = accent or THEME.AMBER
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, 0, 0, 16)
+    lbl.Position = UDim2.new(0, 2, 0, y)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = label .. ": " .. initV
+    lbl.TextColor3 = THEME.MUTED
+    lbl.Font = Enum.Font.Gotham
+    lbl.TextSize = 11
+    lbl.Font = Enum.Font.GothamSemibold
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = parent
+
+    local track = Instance.new("Frame")
+    track.Size = UDim2.new(1, 0, 0, 12)
+    track.Position = UDim2.new(0, 0, 0, y + 22)
+    track.BackgroundColor3 = THEME.BG
+    track.BorderSizePixel = 0
+    track.Active = true
+    track.Parent = parent
+    addCorner(track, 9)
+    addStroke(track, THEME.BORDER_OUT, 1)
+
+    local fill = Instance.new("Frame")
+    fill.Size = UDim2.new((initV - minV) / (maxV - minV), 0, 1, 0)
+    fill.BackgroundColor3 = accent
+    fill.BorderSizePixel = 0
+    fill.Parent = track
+    addCorner(fill, 9)
+
+    local knob = Instance.new("Frame")
+    knob.AnchorPoint = Vector2.new(0.5, 0.5)
+    knob.Size = UDim2.new(0, 18, 0, 18)
+    knob.Position = UDim2.new((initV - minV) / (maxV - minV), 0, 0.5, 0)
+    knob.BackgroundColor3 = THEME.TEXT
+    knob.BorderSizePixel = 0
+    knob.ZIndex = 4
+    knob.Parent = track
+    addCorner(knob, 9999)
+    addStroke(knob, THEME.BORDER_IN, 1)
+
+    local dragging = false
+    local value = initV
+
+    local function setV(v, snap)
+        v = math.clamp(v, minV, maxV)
+        if snap then v = math.floor(v + 0.5) end
+        if v == value then return end
+        value = v
+        lbl.Text = label .. ": " .. v
+        local a = (v - minV) / (maxV - minV)
+        fill.Size = UDim2.new(a, 0, 1, 0)
+        knob.Position = UDim2.new(a, 0, 0.5, 0)
+        if onChanged then onChanged(v) end
+    end
+
+    local function fromX(x)
+        local abs = track.AbsolutePosition
+        local w = track.AbsoluteSize.X
+        if w <= 0 then return end
+        local rel = math.clamp((x - abs.X) / w, 0, 1)
+        setV(minV + rel * (maxV - minV), true)
+    end
+
+    for _, inst in ipairs({ track, knob }) do
+        inst.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1
+               or input.UserInputType == Enum.UserInputType.Touch then
+                dragging = true
+                fromX(input.Position.X)
+            end
+        end)
+    end
+    UIS.InputChanged:Connect(function(input)
+        if not dragging then return end
+        if input.UserInputType == Enum.UserInputType.MouseMovement
+           or input.UserInputType == Enum.UserInputType.Touch then
+            fromX(input.Position.X)
+        end
+    end)
+    UIS.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+           or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end)
+
+    return { set = function(v) setV(v, false) end, get = function() return value end }
+end
+
+-- ---- Mode row ----
+local function makeModeRow(parent, y)
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, 0, 0, 36)
+    row.Position = UDim2.new(0, 0, 0, y)
+    row.BackgroundTransparency = 1
+    row.Parent = parent
+
+    local autoB = Instance.new("TextButton")
+    autoB.Size = UDim2.new(0.5, -3, 1, 0)
+    autoB.Position = UDim2.new(0, 0, 0, 0)
+    autoB.BackgroundColor3 = THEME.CARD
+    autoB.TextColor3 = THEME.OLIVE
+    autoB.Font = Enum.Font.GothamBold
+    autoB.TextSize = 12
+    autoB.Text = "AUTO"
+    autoB.AutoButtonColor = false
+    autoB.Parent = row
+    addCorner(autoB, 6)
+    addStroke(autoB, THEME.OLIVE_DIM, 1)
+
+    local keyB = Instance.new("TextButton")
+    keyB.Size = UDim2.new(0.5, -3, 1, 0)
+    keyB.Position = UDim2.new(0.5, 3, 0, 0)
+    keyB.BackgroundColor3 = THEME.CARD
+    keyB.TextColor3 = THEME.MUTED
+    keyB.Font = Enum.Font.GothamBold
+    keyB.TextSize = 12
+    keyB.Text = "KEY"
+    keyB.AutoButtonColor = false
+    keyB.Parent = row
+    addCorner(keyB, 6)
+    addStroke(keyB, THEME.BORDER_OUT, 1)
+
+    return autoB, keyB
+end
+
+-- ============================================================================
+-- AIMBOT TAB
+-- ============================================================================
+local aimbotToggle = makeToggle(tabAimbot, 0, "AIMBOT", false)
+
+sectionLabel(tabAimbot, "ACTIVATION MODE", 64)
+local autoB, keyB = makeModeRow(tabAimbot, 82)
+
+local chooseKeyBtn = Instance.new("TextButton")
+chooseKeyBtn.Size = UDim2.new(1, 0, 0, 34)
+chooseKeyBtn.Position = UDim2.new(0, 0, 0, 120)
+chooseKeyBtn.BackgroundColor3 = THEME.CARD
+chooseKeyBtn.TextColor3 = THEME.TEXT
+chooseKeyBtn.Font = Enum.Font.GothamBold
+chooseKeyBtn.TextSize = 10
+chooseKeyBtn.Text = "CHOOSE KEY: (none)"
+chooseKeyBtn.AutoButtonColor = false
+chooseKeyBtn.Visible = false
+chooseKeyBtn.Parent = tabAimbot
+addCorner(chooseKeyBtn, 6)
+addStroke(chooseKeyBtn, THEME.BORDER_OUT, 1)
+
+sectionLabel(tabAimbot, "TUNING", 166)
+local smoothSlider = makeSlider(tabAimbot, 184, "Smoothness", 0, 100, SMOOTHNESS, THEME.AMBER, function(v)
+    SMOOTHNESS = v
+end)
+
+sectionLabel(tabAimbot, "FIELD OF VIEW", 242)
+local fovSlider = makeSlider(tabAimbot, 260, "FOV Radius", FOV_MIN_RADIUS, FOV_MAX_RADIUS, fovRadius, THEME.AMBER, function(v)
+    fovRadius = v
+    refreshFovVisual()
+end)
+
+-- ============================================================================
+-- VISUALS TAB
+-- ============================================================================
+local chamsToggle = makeToggle(tabVisuals, 0, "CHAMS", false, THEME.RED)
+sectionLabel(tabVisuals, "CHAMS COLOR", 64)
+
+local chamsColorBtn = Instance.new("TextButton")
+chamsColorBtn.Size = UDim2.new(1, 0, 0, 30)
+chamsColorBtn.Position = UDim2.new(0, 0, 0, 82)
+chamsColorBtn.BackgroundColor3 = THEME.CARD
+chamsColorBtn.TextColor3 = chamsColor
+chamsColorBtn.Font = Enum.Font.GothamBold
+chamsColorBtn.TextSize = 10
+chamsColorBtn.Text = "CHAMS COLOR: RED"
+chamsColorBtn.AutoButtonColor = false
+chamsColorBtn.Parent = tabVisuals
+addCorner(chamsColorBtn, 6)
+addStroke(chamsColorBtn, THEME.BORDER_OUT, 1)
+
+sectionLabel(tabVisuals, "FOV CIRCLE", 126)
+local showFovToggle = makeToggle(tabVisuals, 144, "SHOW FOV", false)
+
+local fovColorBtn = Instance.new("TextButton")
+fovColorBtn.Size = UDim2.new(1, 0, 0, 30)
+fovColorBtn.Position = UDim2.new(0, 0, 0, 208)
+fovColorBtn.BackgroundColor3 = THEME.CARD
+fovColorBtn.TextColor3 = THEME.TEXT
+fovColorBtn.Font = Enum.Font.GothamBold
+fovColorBtn.TextSize = 10
+fovColorBtn.Text = "FOV COLOR: WHITE"
+fovColorBtn.AutoButtonColor = false
+fovColorBtn.Parent = tabVisuals
+addCorner(fovColorBtn, 6)
+addStroke(fovColorBtn, THEME.BORDER_OUT, 1)
+
+-- ============================================================================
+-- SETTINGS TAB
+-- ============================================================================
+local teamToggle = makeToggle(tabSettings, 0, "TEAM CHECK", false, THEME.OLIVE)
+local wallToggle = makeToggle(tabSettings, 62, "WALL CHECK", false, THEME.OLIVE)
+
+sectionLabel(tabSettings, "SYSTEM STATUS", 128)
+local statusCard = Instance.new("Frame")
+statusCard.Size = UDim2.new(1, 0, 0, 124)
+statusCard.Position = UDim2.new(0, 0, 0, 146)
+statusCard.BackgroundColor3 = THEME.CARD
+statusCard.BorderSizePixel = 0
+statusCard.Parent = tabSettings
+addCorner(statusCard, 9)
+addStroke(statusCard, THEME.BORDER_OUT, 1, 0.18)
+local statusCardGradient = Instance.new("UIGradient")
+statusCardGradient.Color = ColorSequence.new(THEME.CARD, THEME.PANEL)
+statusCardGradient.Rotation = 90
+statusCardGradient.Parent = statusCard
+local statusAccent = Instance.new("Frame")
+statusAccent.Size = UDim2.new(0, 3, 1, -20)
+statusAccent.Position = UDim2.new(0, 0, 0, 10)
+statusAccent.BackgroundColor3 = THEME.AMBER
+statusAccent.BorderSizePixel = 0
+statusAccent.Parent = statusCard
+addCorner(statusAccent, 3)
+local function makeStatusLine(y, initial)
+    local l = Instance.new("TextLabel")
+    l.Size = UDim2.new(1, 0, 0, 14)
+    l.Position = UDim2.new(0, 0, 0, y)
+    l.BackgroundTransparency = 1
+    l.Text = initial
+    l.TextColor3 = THEME.MUTED
+    l.Font = Enum.Font.Gotham
+    l.TextSize = 10
+    l.TextXAlignment = Enum.TextXAlignment.Left
+    l.ZIndex = 2
+    l.Parent = tabSettings
+    return l
+end
+local statusLbl = makeStatusLine(158, "Status: Idle")
+local infoLbl   = makeStatusLine(178, "Target: None")
+local distLbl   = makeStatusLine(198, "Distance: -")
+local teamLbl   = makeStatusLine(218, "My Team: Unknown")
+local npcLbl    = makeStatusLine(238, "NPCs tracked: 0")
+
+-- ============================================================================
+-- Tab switching
+-- ============================================================================
+switchTab = function(name)
+    if name == activeTab then return end
+    local oldGroup = (activeTab == "AIMBOT") and tabAimbot
+        or (activeTab == "VISUALS") and tabVisuals
+        or tabSettings
+    local newGroup = (name == "AIMBOT") and tabAimbot
+        or (name == "VISUALS") and tabVisuals
+        or tabSettings
+    local newIdx = (name == "AIMBOT") and 0 or (name == "VISUALS") and 1 or 2
+    activeTab = name
+    for _, n in ipairs(tabNames) do
+        local selected = (n == name)
+        tween(tabButtons[n], {
+            TextColor3 = selected and THEME.TEXT or THEME.MUTED,
+            BackgroundTransparency = selected and 0.08 or 1,
+        }, 0.15)
+        local stroke = tabButtons[n]:FindFirstChildOfClass("UIStroke")
+        if stroke then
+            tween(stroke, {
+                Color = selected and THEME.AMBER or THEME.BORDER_OUT,
+                Transparency = selected and 0.12 or 1,
+            }, 0.15)
+        end
+    end
+    tween(tabUnderline, { Position = UDim2.new(newIdx / #tabNames, 0, 1, 0), Size = UDim2.new(1 / #tabNames, -2, 0, 2) }, 0.18)
+    newGroup.Visible = true
+    newGroup.GroupTransparency = 1
+    tween(newGroup, { GroupTransparency = 0 }, 0.15)
+    tween(oldGroup, { GroupTransparency = 1 }, 0.12)
+    task.delay(0.13, function()
+        oldGroup.Visible = false
+        oldGroup.GroupTransparency = 0
+    end)
+end
+
+for name, btn in pairs(tabButtons) do
+    btn.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+           or input.UserInputType == Enum.UserInputType.Touch then
+            switchTab(name)
+        end
+    end)
+end
+switchTab("AIMBOT")
+
+-- ============================================================================
+-- Floating orb + mobile hold
+-- ============================================================================
+local circle = Instance.new("TextButton")
+circle.Name = "FloatingCircle"
+circle.Size = UDim2.new(0, 48, 0, 48)
+circle.AnchorPoint = Vector2.new(1, 0)
+circle.Position = UDim2.new(1, -16, 0, 80 + inset.Y)
+circle.BackgroundColor3 = THEME.BG
+circle.TextColor3 = THEME.OLIVE
+circle.Font = Enum.Font.GothamBold
+circle.TextSize = 16
+circle.Text = "CIV"
+circle.Visible = false
+circle.AutoButtonColor = false
+circle.Active = true
+circle.ZIndex = 1000
+circle.Parent = gui
+addCorner(circle, 9999)
+addStroke(circle, THEME.BORDER_OUT, 1.5)
+
+local holdBtn = Instance.new("TextButton")
+holdBtn.Name = "HoldBtn"
+holdBtn.Size = UDim2.new(0, 96, 0, 64)
+holdBtn.Position = UDim2.new(1, -116, 0.5, 40)
+holdBtn.BackgroundColor3 = THEME.PANEL
+holdBtn.BackgroundTransparency = 0.15
+holdBtn.TextColor3 = THEME.OLIVE
+holdBtn.Font = Enum.Font.GothamBold
+holdBtn.TextSize = 13
+holdBtn.Text = "HOLD AIM"
+holdBtn.AutoButtonColor = false
+holdBtn.Active = true
+holdBtn.Visible = false
+holdBtn.ZIndex = 900
+holdBtn.Parent = gui
+addCorner(holdBtn, 12)
+addStroke(holdBtn, THEME.OLIVE_DIM, 2)
+
+-- ============================================================================
+-- Dragging: main panel moves only from the header background.
+-- A short movement threshold separates clicks from drags. The minimize button
+-- is excluded, and release/focus loss always terminates the drag cleanly.
+-- ============================================================================
+local DRAG_THRESHOLD = 7
+local dragState = {
+    pending = false,
+    active = false,
+    pointerType = nil,
+    touchInput = nil,
+    startPos = Vector2.new(),
+    startFrame = UDim2.new(),
+    target = nil,
+}
+
+local function isPointerStart(input)
+    return input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch
+end
+
+local function clampMainPosition(x, y)
+    local vp = camera.ViewportSize
+    local size = main.AbsoluteSize
+    local minY = inset.Y + 4
+    local maxX = math.max(4, vp.X - size.X - 4)
+    local maxY = math.max(minY, vp.Y - size.Y - 4)
+    return math.clamp(x, 4, maxX), math.clamp(y, minY, maxY)
+end
+
+local function finishDrag()
+    if dragState.target == main and not isMinimized then
+        lastMainPosition = main.Position
+    end
+    dragState.pending = false
+    dragState.active = false
+    dragState.pointerType = nil
+    dragState.touchInput = nil
+    dragState.target = nil
+end
+
+header.InputBegan:Connect(function(input)
+    if not isPointerStart(input) or isMinimized then return end
+
+    -- Never begin a panel drag from the minimize control.
+    if input.Position.X >= closeBtn.AbsolutePosition.X - 6
+       and input.Position.X <= closeBtn.AbsolutePosition.X + closeBtn.AbsoluteSize.X + 6
+       and input.Position.Y >= closeBtn.AbsolutePosition.Y - 6
+       and input.Position.Y <= closeBtn.AbsolutePosition.Y + closeBtn.AbsoluteSize.Y + 6 then
+        return
+    end
+
+    if dragState.pending or dragState.active then return end
+    dragState.pending = true
+    dragState.active = false
+    dragState.pointerType = input.UserInputType
+    dragState.touchInput = (input.UserInputType == Enum.UserInputType.Touch) and input or nil
+    dragState.startPos = Vector2.new(input.Position.X, input.Position.Y)
+    dragState.startFrame = main.Position
+    dragState.target = main
+end)
+
+UIS.InputChanged:Connect(function(input)
+    if not dragState.pending or dragState.target ~= main then return end
+
+    local isMatchingPointer =
+        (dragState.pointerType == Enum.UserInputType.MouseButton1
+            and input.UserInputType == Enum.UserInputType.MouseMovement)
+        or (dragState.pointerType == Enum.UserInputType.Touch
+            and input == dragState.touchInput)
+
+    if not isMatchingPointer then return end
+
+    local current = Vector2.new(input.Position.X, input.Position.Y)
+    local delta = current - dragState.startPos
+
+    if not dragState.active then
+        if delta.Magnitude < DRAG_THRESHOLD then return end
+        dragState.active = true
+    end
+
+    local x = dragState.startFrame.X.Offset + delta.X
+    local y = dragState.startFrame.Y.Offset + delta.Y
+    x, y = clampMainPosition(x, y)
+    main.Position = UDim2.new(0, x, 0, y)
+end)
+
+UIS.InputEnded:Connect(function(input)
+    if not dragState.pending then return end
+
+    local released =
+        (dragState.pointerType == Enum.UserInputType.MouseButton1
+            and input.UserInputType == Enum.UserInputType.MouseButton1)
+        or (dragState.pointerType == Enum.UserInputType.Touch
+            and input == dragState.touchInput)
+
+    if released then finishDrag() end
+end)
+
+UIS.WindowFocusReleased:Connect(finishDrag)
+
+-- Minimize / restore
+-- ============================================================================
+local function minimizeUI()
+    if isMinimized then return end
+    isMinimized = true
+    lastMainPosition = main.Position
+    tween(main, { Size = UDim2.new(0, 0, 0, 0), BackgroundTransparency = 1 }, 0.18)
+    task.delay(0.18, function()
+        main.Visible = false
+        main.BackgroundTransparency = 0
+    end)
+    holdBtn.Visible = false
+    circle.Visible = true
+    circle.Size = UDim2.new(0, 0, 0, 0)
+    tween(circle, { Size = UDim2.new(0, 48, 0, 48) }, 0.2, Enum.EasingStyle.Back)
+end
+local function restoreUI()
+    if not isMinimized then return end
+    isMinimized = false
+    circle.Visible = false
+    local w, h = layoutSize()
+    main.Visible = true
+    local x = lastMainPosition.X.Offset
+    local y = lastMainPosition.Y.Offset
+    x, y = math.clamp(x, 4, math.max(4, camera.ViewportSize.X - w - 4)),
+           math.clamp(y, inset.Y + 4, math.max(inset.Y + 4, camera.ViewportSize.Y - h - 4))
+    main.Position = UDim2.new(0, x, 0, y)
+    main.Size = UDim2.new(0, 0, 0, 0)
+    tween(main, { Size = UDim2.new(0, w, 0, h) }, 0.22)
+    if aimbotMode == "KEY" and aimbotEnabled then holdBtn.Visible = true end
+    switchTab(activeTab) -- re-assert; switchTab is idempotent per current tab
+end
+local function bindClick(button, callback)
+    button.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+           or input.UserInputType == Enum.UserInputType.Touch then
+            callback()
+        end
+    end)
+end
+bindClick(closeBtn, minimizeUI)
+bindClick(circle,   restoreUI)
+
+camera:GetPropertyChangedSignal("ViewportSize"):Connect(function()
+    if not isMinimized then
+        local w, h = layoutSize()
+        main.Size = UDim2.new(0, w, 0, h)
+        local x = main.Position.X.Offset
+        local y = main.Position.Y.Offset
+        x, y = math.clamp(x, 4, math.max(4, camera.ViewportSize.X - w - 4)),
+               math.clamp(y, inset.Y + 4, math.max(inset.Y + 4, camera.ViewportSize.Y - h - 4))
+        main.Position = UDim2.new(0, x, 0, y)
+        lastMainPosition = main.Position
+    end
+    if circle.Visible then
+        local vp = camera.ViewportSize
+        local p = circle.AbsolutePosition
+        circle.Position = UDim2.new(0,
+            math.clamp(p.X, 12, math.max(12, vp.X - 12 - 48)),
+            0, math.clamp(p.Y, inset.Y + 12, math.max(inset.Y + 12, vp.Y - 90 - 48)))
+    end
+end)
+
+-- ============================================================================
+-- FACTION RESOLUTION (single source of truth)
+-- ============================================================================
+local FACTION_ATTR_NAMES  = { "Team", "Faction", "team", "faction" }
+local FACTION_CHILD_NAMES = { "Team", "Faction" }
+
+local function readAttr(inst, name)
+    if not inst then return nil end
+    local ok, v = pcall(function() return inst:GetAttribute(name) end)
+    if ok and v ~= nil and tostring(v) ~= "" then return tostring(v) end
+    return nil
+end
+
+local function readChild(inst, name)
+    if not inst then return nil end
+    for _, c in ipairs(inst:GetChildren()) do
+        if c.Name == name and (c:IsA("StringValue") or c:IsA("IntValue") or c:IsA("NumberValue")) then
+            return tostring(c.Value)
+        end
+    end
+    return nil
+end
+
+-- Returns { kind, value } or nil. Default TeamColor is explicitly ignored.
+resolveFaction = function(entity, char)
+    if entity and typeof(entity) == "Instance" and entity:IsA("Player") then
+        if entity.Team ~= nil then
+            return { kind = "RobloxTeam", value = tostring(entity.Team) }
+        end
+        local ok, tc = pcall(function() return entity.TeamColor end)
+        if ok and tc ~= nil and tc ~= Enum.TeamColor.MediumStoneGrey then
+            return { kind = "RobloxTeamColor", value = tostring(tc) }
+        end
+        for _, a in ipairs(FACTION_ATTR_NAMES) do
+            local v = readAttr(entity, a)
+            if v then return { kind = "PlayerTeamAttr", value = v } end
+        end
+        for _, c in ipairs(FACTION_CHILD_NAMES) do
+            local v = readChild(entity, c)
+            if v then return { kind = "PlayerTeamChild", value = v } end
+        end
+    end
+    if char then
+        for _, a in ipairs(FACTION_ATTR_NAMES) do
+            local v = readAttr(char, a)
+            if v then return { kind = "CharTeamAttr", value = v } end
+        end
+        for _, c in ipairs(FACTION_CHILD_NAMES) do
+            local v = readChild(char, c)
+            if v then return { kind = "CharTeamChild", value = v } end
+        end
+        local classTeam = char:FindFirstChildOfClass("Team")
+        if classTeam then return { kind = "CharTeamClass", value = tostring(classTeam) } end
+    end
+    return nil
+end
+
+getTeamStatus = function(otherOwner, otherChar)
+    local mine   = resolveFaction(player, player.Character)
+    local theirs = resolveFaction(otherOwner, otherChar)
+    if not mine or not theirs then return "unknown" end
+    if mine.kind == theirs.kind and mine.value == theirs.value then return "ally" end
+    return "enemy"
+end
+
+-- Central decision. Caller never has to decide what "unknown" means; this does.
+factionDecision = function(otherOwner, otherChar)
+    if not teamCheckEnabled then return "enemy" end
+    return getTeamStatus(otherOwner, otherChar)
+end
+
+isAllowedByTeam = function(otherOwner, otherChar)
+    return factionDecision(otherOwner, otherChar) ~= "ally"
+end
+
+isConfirmedEnemy = function(otherOwner, otherChar)
+    return factionDecision(otherOwner, otherChar) == "enemy"
+end
+
+updateTeamLabel = function()
+    local f = resolveFaction(player, player.Character)
+    if f then
+        teamLbl.Text = "My Team: " .. f.value
+        teamLbl.TextColor3 = THEME.TEXT
+    else
+        teamLbl.Text = "My Team: None"
+        teamLbl.TextColor3 = THEME.MUTED
+    end
+end
+
+local function pollMyTeam()
+    if teamPollConn then return end
+    local framesLeft = 5
+    teamPollConn = RunService.Heartbeat:Connect(function()
+        if player.Team or framesLeft <= 0 then
+            teamPollConn:Disconnect()
+            teamPollConn = nil
+            updateTeamLabel()
+            return
+        end
+        framesLeft -= 1
+    end)
+end
+
+-- ============================================================================
+-- ENTITY VALIDATION
+-- ============================================================================
+local BAD_STATES = {
+    [Enum.HumanoidStateType.Dead] = true,
+}
+local isDeadState
+
+-- Unified validator. Works for Players AND NPC Models.
+-- Returns (char, hum, root, aimParts) or nil.
+validateEntity = function(owner, char)
+    if not char or not char.Parent then return nil end
+    if owner then
+        if Players:GetPlayerFromCharacter(char) ~= owner then return nil end
+        if owner.Character ~= char then return nil end
+    else
+        if Players:GetPlayerFromCharacter(char) ~= nil then return nil end
+        if not char:IsDescendantOf(Workspace) then return nil end
+    end
+    if not char:IsDescendantOf(Workspace) then return nil end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Parent ~= char or hum.Health <= 0 or hum.MaxHealth <= 0 then return nil end
+    if isDeadState and isDeadState(hum) then return nil end
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if not root or not root:IsA("BasePart") or not root:IsDescendantOf(char) then return nil end
+    local head = char:FindFirstChild("Head")
+    local upper = char:FindFirstChild("UpperTorso")
+    local parts = {}
+    if head and head:IsA("BasePart") then table.insert(parts, head) end
+    if upper and upper:IsA("BasePart") then table.insert(parts, upper) end
+    table.insert(parts, root)
+    return char, hum, root, parts
+end
+
+resolveAimParts = function(char)
+    if not char or not char.Parent then return nil end
+    local head = char:FindFirstChild("Head")
+    local upper = char:FindFirstChild("UpperTorso")
+    local root = char:FindFirstChild("HumanoidRootPart")
+    local parts = {}
+    if head and head:IsA("BasePart") then table.insert(parts, head) end
+    if upper and upper:IsA("BasePart") then table.insert(parts, upper) end
+    if root and root:IsA("BasePart") then table.insert(parts, root) end
+    if #parts == 0 then return nil end
+    return parts
+end
+
+isDeadState = function(hum)
+    if not hum or not hum.Parent then return true end
+    local ok, state = pcall(function() return hum:GetState() end)
+    return not ok or BAD_STATES[state] == true
+end
+
+isValidTarget = function(part)
+    local char = targetChar
+    if not part or not part:IsA("BasePart") or not part.Parent then return false end
+    if not char or not char.Parent or not part:IsDescendantOf(char) then return false end
+    if targetOwner then
+        if targetOwner.Character ~= char or Players:GetPlayerFromCharacter(char) ~= targetOwner then return false end
+    elseif Players:GetPlayerFromCharacter(char) ~= nil or not npcs[char] then
+        return false
+    end
+    local validChar, hum, root = validateEntity(targetOwner, char)
+    if not validChar or not hum or hum.Health <= 0 or isDeadState(hum) then return false end
+    if not root or not root.Parent or not root:IsDescendantOf(char) then return false end
+    return true
+end
+
+clearTarget = function()
+    target = nil
+    targetChar = nil
+    targetOwner = nil
+    targetScore = math.huge
+end
+
+
+-- Track each character's lifetime independently. Every connection is stored
+-- per Model and disconnected on removal/replacement, so rapid respawns cannot
+-- leave old Humanoid callbacks attached to a new character.
+local function disconnectCharacterLifetime(char)
+    local conns = characterLifetimeConns[char]
+    if not conns then return end
+    for _, conn in ipairs(conns) do
+        pcall(function() conn:Disconnect() end)
+    end
+    characterLifetimeConns[char] = nil
+end
+
+local function invalidateCharacter(char)
+    if targetChar == char then clearTarget() end
+    if removeChamsFor then removeChamsFor(char) end
+end
+
+local function watchCharacterLifetime(owner, char)
+    if not char or not char:IsA("Model") then return end
+    disconnectCharacterLifetime(char)
+    local conns = {}
+    characterLifetimeConns[char] = conns
+    local watchedHumanoids = setmetatable({}, { __mode = "k" })
+
+    local function watchHumanoid(hum)
+        if not hum or not hum:IsA("Humanoid") or watchedHumanoids[hum] then return end
+        watchedHumanoids[hum] = true
+        local function checkHealth()
+            if hum.Parent ~= char or hum.Health <= 0 or isDeadState(hum) then
+                invalidateCharacter(char)
+            end
+        end
+        table.insert(conns, hum.Died:Connect(function() invalidateCharacter(char) end))
+        table.insert(conns, hum.HealthChanged:Connect(function(health)
+            if health <= 0 then invalidateCharacter(char) end
+        end))
+        table.insert(conns, hum.StateChanged:Connect(function(_, newState)
+            if newState == Enum.HumanoidStateType.Dead then invalidateCharacter(char) end
+        end))
+        checkHealth()
+    end
+
+    table.insert(conns, char.ChildAdded:Connect(function(child)
+        if child:IsA("Humanoid") then watchHumanoid(child) end
+    end))
+    table.insert(conns, char.ChildRemoved:Connect(function(child)
+        if child:IsA("Humanoid") or child.Name == "HumanoidRootPart" then
+            invalidateCharacter(char)
+        end
+    end))
+    table.insert(conns, char.AncestryChanged:Connect(function(_, parent)
+        if parent == nil then
+            invalidateCharacter(char)
+            disconnectCharacterLifetime(char)
+        end
+    end))
+    table.insert(conns, char.Destroying:Connect(function()
+        invalidateCharacter(char)
+        disconnectCharacterLifetime(char)
+    end))
+    watchHumanoid(char:FindFirstChildOfClass("Humanoid"))
+end
+
+-- ============================================================================
+-- NPC TRACKING
+-- ============================================================================
+local function isNpcModel(m)
+    if not m:IsA("Model") then return false end
+    if Players:GetPlayerFromCharacter(m) then return false end
+    local hum = m:FindFirstChildOfClass("Humanoid")
+    if not hum then return false end
+    return m:FindFirstChild("HumanoidRootPart") ~= nil
+end
+
+local function addNpc(m)
+    if isNpcModel(m) then
+        npcs[m] = true
+        watchCharacterLifetime(nil, m)
+    end
+end
+local function removeNpc(m)
+    npcs[m] = nil
+    invalidateCharacter(m)
+    disconnectCharacterLifetime(m)
+end
+
+for _, d in ipairs(Workspace:GetDescendants()) do
+    if d:IsA("Model") then addNpc(d) end
+end
+Workspace.DescendantAdded:Connect(function(d)
+    if d:IsA("Model") then addNpc(d) end
+end)
+Workspace.DescendantRemoving:Connect(function(d)
+    if npcs[d] then removeNpc(d) end
+end)
+
+-- ============================================================================
+-- CHAMS
+-- ============================================================================
+local function chamsSignature()
+    return string.format("%d|%d|%d", math.floor(chamsColor.R * 255), math.floor(chamsColor.G * 255), math.floor(chamsColor.B * 255))
+end
+
+local function findExistingHighlight(char)
+    for _, c in ipairs(char:GetChildren()) do
+        if c:IsA("Highlight") and c.Name == "CivChams" then return c end
+    end
+    return nil
+end
+
+removeChamsFor = function(char)
+    local entry = chamsHighlights[char]
+    if entry then
+        pcall(function() entry.hl:Destroy() end)
+        chamsHighlights[char] = nil
+    end
+    local stray = findExistingHighlight(char)
+    if stray then pcall(function() stray:Destroy() end) end
+end
+
+applyChamsFor = function(owner, char)
+    if not chamsEnabled then return end
+    if not char or not char.Parent then return end
+    local _, hum = validateEntity(owner, char)
+    if not hum then return nil end
+    if not isConfirmedEnemy(owner, char) then return nil end
+
+    local entry = chamsHighlights[char]
+    if entry and entry.hl.Parent ~= char then
+        pcall(function() entry.hl:Destroy() end)
+        chamsHighlights[char] = nil
+        entry = nil
+    end
+    local stray = findExistingHighlight(char)
+    if entry and stray and stray ~= entry.hl then
+        pcall(function() stray:Destroy() end)
+    end
+    local sig = chamsSignature()
+    if not entry then
+        local hl = stray or Instance.new("Highlight")
+        hl.Name = "CivChams"
+        hl.Adornee = char
+        hl.FillColor = chamsColor
+        hl.FillTransparency = 0.6
+        hl.OutlineColor = chamsColor
+        hl.OutlineTransparency = 0
+        hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        if hl.Parent ~= char then hl.Parent = char end
+        chamsHighlights[char] = { hl = hl, sig = sig }
+    else
+        local hl = entry.hl
+        if hl.FillColor ~= chamsColor then hl.FillColor = chamsColor end
+        if hl.OutlineColor ~= chamsColor then hl.OutlineColor = chamsColor end
+        entry.sig = sig
+    end
+end
+
+clearAllChams = function()
+    for char, _ in pairs(chamsHighlights) do
+        removeChamsFor(char)
+    end
+end
+
+refreshChams = function()
+    if not chamsEnabled then
+        clearAllChams()
+        return
+    end
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= player then
+            local char = p.Character
+            if char then applyChamsFor(p, char) end
+        end
+    end
+    for m, _ in pairs(npcs) do
+        if m.Parent then applyChamsFor(nil, m) end
+    end
+    for char, _ in pairs(chamsHighlights) do
+        local owner = Players:GetPlayerFromCharacter(char)
+        local keep = false
+        if owner then
+            if owner ~= player and owner.Character == char then
+                if isConfirmedEnemy(owner, char) and validateEntity(owner, char) then keep = true end
+            end
+        else
+            if npcs[char] and char.Parent and isConfirmedEnemy(nil, char) and validateEntity(nil, char) then
+                keep = true
+            end
+        end
+        if not keep then removeChamsFor(char) end
+    end
+end
+
+local function startChamsWatchdog()
+    if watchConn then return end
+    watchConn = RunService.Heartbeat:Connect(function(dt)
+        if not (chamsEnabled or teamCheckEnabled) then return end
+        watchTick += dt
+        if watchTick < 0.25 then return end
+        watchTick = 0
+        pcall(refreshChams)
+    end)
+end
+
+-- ============================================================================
+-- WEAPON WATCHER
+-- ============================================================================
+refreshEquippedTool = function()
+    local char = player.Character
+    local found = nil
+    if char then
+        for _, child in ipairs(char:GetChildren()) do
+            if child:IsA("Tool") then found = child; break end
+        end
+    end
+    equippedTool = found
+end
+
+disconnectCharWatchers = function()
+    for _, c in ipairs(charWatchers) do pcall(function() c:Disconnect() end) end
+    charWatchers = {}
+end
+
+attachCharacterWatchers = function(char)
+    disconnectCharWatchers()
+    if not char then return end
+    table.insert(charWatchers, char.ChildAdded:Connect(function(child)
+        if child:IsA("Tool") then refreshEquippedTool() end
+    end))
+    table.insert(charWatchers, char.ChildRemoved:Connect(function(child)
+        if child:IsA("Tool") then refreshEquippedTool() end
+    end))
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if hum then
+        table.insert(charWatchers, hum.StateChanged:Connect(function(_, new)
+            if new == Enum.HumanoidStateType.Dead then clearTarget() end
+        end))
+    end
+    refreshEquippedTool()
+end
+
+attachCharacterWatchers(player.Character)
+if player.Character then watchCharacterLifetime(player, player.Character) end
+player.CharacterAdded:Connect(function(char)
+    clearTarget()
+    watchCharacterLifetime(player, char)
+    attachCharacterWatchers(char)
+    updateTeamLabel()
+end)
+player.CharacterRemoving:Connect(function(char)
+    invalidateCharacter(char)
+    disconnectCharacterLifetime(char)
+end)
+
+-- ============================================================================
+-- VISIBILITY (Wall Check)
+-- ============================================================================
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.IgnoreWater = true
+-- RespectCanCollide is intentionally NOT set: default (true) is what a
+-- normal visibility ray wants — only collidable parts block.
+rayParams.RespectCanCollide = true
+
+local function buildExcludeList(targetChar)
+    -- Exclude the local player's character and camera, plus any non-collidable
+    -- decorative effects commonly used for VFX that should not block vision.
+    -- Crucially, we DO NOT exclude the target character: we want the ray to hit
+    -- the target's own hitboxes so we can measure obstruction correctly.
+    local list = { camera, Lighting }
+    if player.Character then table.insert(list, player.Character) end
+    local bp = player:FindFirstChildOfClass("Backpack")
+    if bp then table.insert(list, bp) end
+    return list
+end
+
+local function isVisible(targetChar, aimParts)
+    local origin = camera.CFrame.Position
+    rayParams.FilterDescendantsInstances = buildExcludeList(targetChar)
+    for _, ap in ipairs(aimParts) do
+        if ap.Parent then
+            local dir = ap.Position - origin
+            if dir.Magnitude < 0.01 then return true end
+            for _, offset in ipairs(WALL_RAY_OFFSETS) do
+                local targetPos = ap.Position + offset
+                local d = targetPos - origin
+                local result = Workspace:Raycast(origin, d, rayParams)
+                if not result then return true end
+                if result.Instance and result.Instance:IsDescendantOf(targetChar) then return true end
+            end
+        end
+    end
+    return false
+end
+
+-- ============================================================================
+-- FOV / SCREEN
+-- ============================================================================
+local function screenFovDistance(aimParts)
+    local vp = camera.ViewportSize
+    local cx, cy = vp.X * 0.5, vp.Y * 0.5
+    local best = nil
+    for _, ap in ipairs(aimParts) do
+        if ap.Parent then
+            local sp, onScreen = camera:WorldToViewportPoint(ap.Position)
+            if onScreen and sp.Z > 0 then
+                local dx, dy = sp.X - cx, sp.Y - cy
+                local d = math.sqrt(dx * dx + dy * dy)
+                if d <= fovRadius then
+                    if not best or d < best then best = d end
+                end
+            end
+        end
+    end
+    return best
+end
+
+-- ============================================================================
+-- TARGET SELECTION
+-- ============================================================================
+local function evaluateCandidate(owner, char, myPos, maxR2)
+    local chk, hum, root, aimParts = validateEntity(owner, char)
+    if not chk then return nil end
+    local d2 = (root.Position - myPos).Magnitude ^ 2
+    if d2 > maxR2 then return nil end
+    if not isAllowedByTeam(owner, char) then return nil end
+    local sd = screenFovDistance(aimParts)
+    if not sd then return nil end
+    return { owner = owner, char = char, hum = hum, root = root, parts = aimParts, world2 = d2, screen = sd }
+end
+
+findBestTarget = function()
+    local myChar = player.Character
+    local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    local myPos = (myRoot and myRoot.Position) or camera.CFrame.Position
+    local maxR2 = MAX_RANGE * MAX_RANGE
+
+    local best = nil
+    local candidates = nil
+    local useWall = wallCheckEnabled
+
+    local function consider(c)
+        if not c then return end
+        if useWall then
+            candidates = candidates or {}
+            table.insert(candidates, c)
+        else
+            if not best
+               or c.screen < best.screen
+               or (c.screen == best.screen and c.world2 < best.world2) then
+                best = c
+            end
+        end
+    end
+
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= player and p.Character then
+            consider(evaluateCandidate(p, p.Character, myPos, maxR2))
+        end
+    end
+    for m, _ in pairs(npcs) do
+        if m.Parent then
+            consider(evaluateCandidate(nil, m, myPos, maxR2))
+        end
+    end
+
+    if useWall and candidates then
+        table.sort(candidates, function(a, b)
+            if math.abs(a.screen - b.screen) > 0.5 then return a.screen < b.screen end
+            return a.world2 < b.world2
+        end)
+        for _, c in ipairs(candidates) do
+            if not isDeadState(c.hum) and isVisible(c.char, c.parts) then
+                best = c
+                break
+            end
+        end
+    end
+
+    if not best then return nil end
+    if isDeadState(best.hum) then return nil end
+    local parts = resolveAimParts(best.char)
+    if not parts then return nil end
+    local aimPart = parts[1]
+    for _, p in ipairs(parts) do
+        local matched = false
+        for _, name in ipairs(PRIMARY_AIM_NAMES) do
+            if p.Name == name then
+                aimPart = p; matched = true; break
+            end
+        end
+        if matched then break end
+    end
+    return aimPart, best.char, best.screen, math.sqrt(best.world2), best.owner
+end
+
+-- ============================================================================
+-- CAMERA LOCK
+-- ============================================================================
+local function applyCameraLock(dt)
+    if not isValidTarget(target) then
+        clearTarget()
+        return
+    end
+    if not targetChar or not targetChar.Parent then clearTarget(); return end
+    local liveParts = resolveAimParts(targetChar)
+    if not liveParts then return end
+    local livePart = liveParts[1]
+    for _, p in ipairs(liveParts) do
+        local matched = false
+        for _, name in ipairs(PRIMARY_AIM_NAMES) do
+            if p.Name == name then livePart = p; matched = true; break end
+        end
+        if matched then break end
+    end
+    local aimPos = target.Position
+    if livePart.Parent then aimPos = livePart.Position end
+
+    local preCF = camera.CFrame
+    local camPos = preCF.Position
+    local delta = aimPos - camPos
+    if delta.Magnitude < 0.05 then return end
+    local desiredDir = delta.Unit
+    local currentLook = preCF.LookVector
+    local dot = math.clamp(currentLook:Dot(desiredDir), -1, 1)
+    local angle = math.acos(dot)
+    if angle < math.rad(AIM_DEADZONE_DEG) then return end
+
+    local t = 1 - (SMOOTHNESS / 100)
+    if t < SMOOTH_MIN_FRACTION then t = SMOOTH_MIN_FRACTION end
+    local stepAngle = angle * t
+    local newLook
+    if stepAngle >= angle - 1e-6 then
+        newLook = desiredDir
+    else
+        local rotAxis = currentLook:Cross(desiredDir)
+        if rotAxis.Magnitude < 1e-4 then
+            newLook = desiredDir
+        else
+            rotAxis = rotAxis.Unit
+            local s, c = math.sin(stepAngle), math.cos(stepAngle)
+            newLook = (currentLook * c + rotAxis:Cross(currentLook) * s).Unit
+        end
+    end
+    local currentUp = preCF.UpVector
+    local upProj = currentUp - newLook * currentUp:Dot(newLook)
+    if upProj.Magnitude < 1e-4 then
+        upProj = Vector3.new(0, 1, 0) - newLook * newLook.Y
+        if upProj.Magnitude < 1e-4 then upProj = Vector3.new(1, 0, 0) end
+    end
+    upProj = upProj.Unit
+    local right = newLook:Cross(upProj).Unit
+    camera.CFrame = CFrame.fromMatrix(camPos, right, upProj)
+end
+
+-- ============================================================================
+-- ACTIVATION / INPUT
+-- ============================================================================
+updateActiveState = function()
+    if not aimbotEnabled then activeNow = false; return end
+    if aimbotMode == "AUTO" then activeNow = true else activeNow = keyHeld end
+end
+
+local BIND_ACTION = "CivAimbotActivation"
+local function unbindKeyAction() pcall(function() CAS:UnbindAction(BIND_ACTION) end) end
+local function bindKeyAction()
+    unbindKeyAction()
+    if not boundInputType then return end
+    if boundInputType ~= Enum.UserInputType.Keyboard
+       and boundInputType ~= Enum.UserInputType.MouseButton1
+       and boundInputType ~= Enum.UserInputType.MouseButton2
+       and boundInputType ~= Enum.UserInputType.MouseButton3 then return end
+    local inputArg = (boundInputType == Enum.UserInputType.Keyboard) and boundKeyCode or boundInputType
+    if not inputArg then return end
+    CAS:BindAction(BIND_ACTION, function(_, state)
+        if state == Enum.UserInputState.Begin then
+            keyHeld = true; updateActiveState()
+        elseif state == Enum.UserInputState.End or state == Enum.UserInputState.Cancel then
+            keyHeld = false; updateActiveState()
+        end
+        return Enum.ContextActionResult.Pass
+    end, false, inputArg)
+end
+
+UIS.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed or awaitingKeyBind then return end
+    if aimbotMode ~= "KEY" or not boundInputType then return end
+    if input.UserInputType == boundInputType
+       and (boundInputType ~= Enum.UserInputType.Keyboard or input.KeyCode == boundKeyCode) then
+        keyHeld = true; updateActiveState()
+    end
+end)
+UIS.InputEnded:Connect(function(input)
+    if aimbotMode ~= "KEY" or not boundInputType then return end
+    if input.UserInputType == boundInputType
+       and (boundInputType ~= Enum.UserInputType.Keyboard or input.KeyCode == boundKeyCode) then
+        keyHeld = false; updateActiveState()
+    end
+end)
+
+holdBtn.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+       or input.UserInputType == Enum.UserInputType.Touch then
+        keyHeld = true; updateActiveState()
+        tween(holdBtn, { Size = UDim2.new(0, 90, 0, 60) }, 0.08)
+    end
+end)
+holdBtn.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+       or input.UserInputType == Enum.UserInputType.Touch then
+        keyHeld = false; updateActiveState()
+        tween(holdBtn, { Size = UDim2.new(0, 96, 0, 64) }, 0.12, Enum.EasingStyle.Back)
+    end
+end)
+UIS.WindowFocusReleased:Connect(function()
+    keyHeld = false; updateActiveState()
+end)
+
+-- ============================================================================
+-- KEY CAPTURE
+-- ============================================================================
+local function startKeyCapture()
+    if awaitingKeyBind then return end
+    awaitingKeyBind = true
+    chooseKeyBtn.Text = "Press any key or mouse button..."
+    chooseKeyBtn.TextColor3 = THEME.AMBER
+end
+local function finishKeyCapture(input)
+    awaitingKeyBind = false
+    boundInputType = input.UserInputType
+    if input.UserInputType == Enum.UserInputType.Keyboard then
+        boundKeyCode = input.KeyCode
+        chooseKeyBtn.Text = "CHOOSE KEY: " .. tostring(input.KeyCode)
+    else
+        boundKeyCode = nil
+        local label = tostring(input.UserInputType):gsub("Enum.UserInputType.", "")
+        chooseKeyBtn.Text = "CHOOSE KEY: " .. label
+    end
+    chooseKeyBtn.TextColor3 = THEME.TEXT
+    bindKeyAction()
+    keyHeld = false; updateActiveState()
+end
+UIS.InputBegan:Connect(function(input, gameProcessed)
+    if not awaitingKeyBind then return end
+    if input.UserInputType == Enum.UserInputType.MouseButton1 and input.Position then
+        local ap = chooseKeyBtn.AbsolutePosition
+        local as = chooseKeyBtn.AbsoluteSize
+        if input.Position.X >= ap.X and input.Position.X <= ap.X + as.X
+           and input.Position.Y >= ap.Y and input.Position.Y <= ap.Y + as.Y then
+            return
+        end
+    end
+    if input.KeyCode == Enum.KeyCode.Escape then
+        awaitingKeyBind = false
+        chooseKeyBtn.Text = "CHOOSE KEY: " .. (boundKeyCode and tostring(boundKeyCode) or "(none)")
+        chooseKeyBtn.TextColor3 = THEME.TEXT
+        return
+    end
+    finishKeyCapture(input)
+end)
+chooseKeyBtn.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+       or input.UserInputType == Enum.UserInputType.Touch then
+        startKeyCapture()
+    end
+end)
+
+-- ============================================================================
+-- MODE UI
+-- ============================================================================
+setModeUI = function(mode)
+    if mode == "AUTO" then
+        autoB.TextColor3 = THEME.OLIVE
+        autoB:FindFirstChildOfClass("UIStroke").Color = THEME.OLIVE_DIM
+        keyB.TextColor3 = THEME.MUTED
+        keyB:FindFirstChildOfClass("UIStroke").Color = THEME.BORDER_OUT
+        chooseKeyBtn.Visible = false
+        holdBtn.Visible = false
+    else
+        autoB.TextColor3 = THEME.MUTED
+        autoB:FindFirstChildOfClass("UIStroke").Color = THEME.BORDER_OUT
+        keyB.TextColor3 = THEME.OLIVE
+        keyB:FindFirstChildOfClass("UIStroke").Color = THEME.OLIVE_DIM
+        chooseKeyBtn.Visible = true
+        holdBtn.Visible = (aimbotEnabled and not isMinimized)
+    end
+end
+
+autoB.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+       or input.UserInputType == Enum.UserInputType.Touch then
+        aimbotMode = "AUTO"; keyHeld = false; updateActiveState()
+        unbindKeyAction(); setModeUI("AUTO")
+    end
+end)
+keyB.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+       or input.UserInputType == Enum.UserInputType.Touch then
+        aimbotMode = "KEY"; keyHeld = false; updateActiveState()
+        bindKeyAction(); setModeUI("KEY")
+    end
+end)
+
+-- ============================================================================
+-- LOOP
+-- ============================================================================
+local boundActive = false
+
+runFrame = function()
+    if not activeNow then
+        if target then clearTarget() end
+        if infoLbl.Text ~= "Target: None" then
+            infoLbl.Text = "Target: None"; infoLbl.TextColor3 = THEME.MUTED
+        end
+        if aimbotEnabled and aimbotMode == "KEY" and not keyHeld then
+            if statusLbl.Text ~= "Status: Hold key to aim" then
+                statusLbl.Text = "Status: Hold key to aim"
+                statusLbl.TextColor3 = THEME.MUTED
+            end
+        end
+        return
+    end
+
+    if target then
+        local stillOk = isValidTarget(target)
+        if stillOk then
+            local myRoot = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+            local origin = (myRoot and myRoot.Position) or camera.CFrame.Position
+            local d2 = (target.Position - origin).Magnitude ^ 2
+            if d2 > MAX_RANGE * MAX_RANGE then stillOk = false end
+        end
+        if stillOk and targetChar then
+            local aimParts = resolveAimParts(targetChar)
+            if not aimParts then stillOk = false
+            else
+                local sd = screenFovDistance(aimParts)
+                if not sd or sd > fovRadius then stillOk = false end
+                if stillOk and wallCheckEnabled then
+                    if not isVisible(targetChar, aimParts) then stillOk = false end
+                end
+            end
+        end
+        if not stillOk then clearTarget() end
+    end
+
+    local bestPart, bestChar, bestScreen, bestWorld, bestOwner = findBestTarget()
+    if bestPart then
+        if not target then
+            target, targetChar, targetOwner, targetScore = bestPart, bestChar, bestOwner, bestScreen
+        elseif bestScreen < targetScore then
+            target, targetChar, targetOwner, targetScore = bestPart, bestChar, bestOwner, bestScreen
+        end
+    elseif target then
+        clearTarget()
+    end
+
+    if target and targetChar then
+        local want = "Target: " .. targetChar.Name
+        if infoLbl.Text ~= want then
+            infoLbl.Text = want; infoLbl.TextColor3 = THEME.OLIVE
+            statusLbl.Text = "Status: Locked"; statusLbl.TextColor3 = THEME.OLIVE
+        end
+        local myRoot = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+        if myRoot then
+            local d = math.floor((target.Position - myRoot.Position).Magnitude + 0.5)
+            local wantD = "Distance: " .. d
+            if distLbl.Text ~= wantD then distLbl.Text = wantD; distLbl.TextColor3 = THEME.OLIVE end
+        end
+    else
+        if infoLbl.Text ~= "Target: None" then
+            infoLbl.Text = "Target: None"; infoLbl.TextColor3 = THEME.MUTED
+        end
+        if distLbl.Text ~= "Distance: -" then
+            distLbl.Text = "Distance: -"; distLbl.TextColor3 = THEME.MUTED
+        end
+        if statusLbl.Text ~= "Status: Searching..." then
+            statusLbl.Text = "Status: Searching..."; statusLbl.TextColor3 = THEME.MUTED
+        end
+    end
+    npcLbl.Text = "NPCs tracked: " .. tostring((function() local n = 0; for _ in pairs(npcs) do n = n + 1 end; return n end)())
+end
+
+local function boundFrame(dt)
+    if not activeNow then return end
+    runFrame()
+    applyCameraLock(dt)
+end
+
+startLoop = function()
+    if boundActive then return end
+    local ok = pcall(function()
+        RunService:BindToRenderStep(CAMERA_BIND_NAME, Enum.RenderPriority.Input.Value, boundFrame)
+    end)
+    if not ok then
+        pcall(function()
+            RunService:BindToRenderStep(CAMERA_BIND_NAME, Enum.RenderPriority.Camera.Value + 100, boundFrame)
+        end)
+    end
+    boundActive = true
+end
+stopLoop = function()
+    if boundActive then
+        pcall(function() RunService:UnbindFromRenderStep(CAMERA_BIND_NAME) end)
+        pcall(function() RunService:UnbindFromRenderStep(CAMERA_BIND_NAME) end)
+        boundActive = false
+    end
+    clearTarget()
+end
+
+-- ============================================================================
+-- UI STATE UPDATERS
+-- ============================================================================
+setAimbotUI = function(on)
+    armedDot.Visible = on and teamCheckEnabled
+end
+
+reacquireNow = function()
+    clearTarget()
+    if not activeNow then return end
+    local bp, bc, bs, bw, bo = findBestTarget()
+    if bp then target, targetChar, targetScore, targetOwner = bp, bc, bs, bo end
+end
+
+setTeamUI = function(on)
+    teamCheckEnabled = on
+    setAimbotUI(aimbotEnabled)
+    refreshChams()
+    if aimbotEnabled then reacquireNow() end
+end
+
+setWallUI = function(on)
+    wallCheckEnabled = on
+    if aimbotEnabled then reacquireNow() end
+end
+
+setFovUI = function(on)
+    showFovEnabled = on
+    refreshFovVisual()
+end
+
+setChamsUI = function(on)
+    chamsEnabled = on
+    refreshChams()
+end
+
+-- ============================================================================
+-- TOGGLE CALLBACKS
+-- ============================================================================
+aimbotToggle.onClick(function(v)
+    aimbotEnabled = v
+    if aimbotEnabled then
+        if not showFovEnabled then showFovToggle.set(true); setFovUI(true) end
+        updateActiveState()
+        clearTarget()
+        if activeNow then
+            local bp, bc, bs, bw, bo = findBestTarget()
+            if bp then target, targetChar, targetScore, targetOwner = bp, bc, bs, bo end
+        end
+        startLoop()
+        setAimbotUI(true)
+        if aimbotMode == "KEY" and not isMinimized then holdBtn.Visible = true end
+    else
+        stopLoop()
+        setAimbotUI(false)
+        keyHeld = false; holdBtn.Visible = false
+        updateActiveState()
+    end
+end)
+teamToggle.onClick(function(v) setTeamUI(v) end)
+wallToggle.onClick(function(v) setWallUI(v) end)
+showFovToggle.onClick(function(v) setFovUI(v) end)
+chamsToggle.onClick(function(v) setChamsUI(v) end)
+
+-- ============================================================================
+-- COLOR PICKERS
+-- ============================================================================
+local function cycleColor()
+    fovColorIndex = fovColorIndex % #FOV_COLORS + 1
+    fovColor = FOV_COLORS[fovColorIndex]
+    fovColorBtn.Text = "FOV COLOR: " .. FOV_COLOR_NAMES[fovColorIndex]
+    fovColorBtn.TextColor3 = fovColor
+    refreshFovVisual()
+end
+bindClick(fovColorBtn, cycleColor)
+
+local function cycleChamsColor()
+    chamsColorIndex = chamsColorIndex % #CHAMS_COLORS + 1
+    chamsColor = CHAMS_COLORS[chamsColorIndex].color
+    chamsColorBtn.Text = "CHAMS COLOR: " .. CHAMS_COLORS[chamsColorIndex].name
+    chamsColorBtn.TextColor3 = chamsColor
+    refreshChams()
+end
+bindClick(chamsColorBtn, cycleChamsColor)
+
+-- ============================================================================
+-- TEAM / FACTION EVENT HOOKS
+-- ============================================================================
+updateTeamLabel()
+player:GetPropertyChangedSignal("Team"):Connect(function() updateTeamLabel(); refreshChams() end)
+player:GetPropertyChangedSignal("TeamColor"):Connect(function() updateTeamLabel(); refreshChams() end)
+for _, n in ipairs({ "Team", "Faction", "team", "faction" }) do
+    player:GetAttributeChangedSignal(n):Connect(function() updateTeamLabel(); refreshChams() end)
+end
+player.CharacterAdded:Connect(function(char)
+    updateTeamLabel()
+    pollMyTeam()
+    for _, n in ipairs({ "Team", "Faction", "team", "faction" }) do
+        char:GetAttributeChangedSignal(n):Connect(function() updateTeamLabel(); refreshChams() end)
+    end
+end)
+
+-- ============================================================================
+-- PER-PLAYER BINDING
+-- ============================================================================
+bindPlayer = function(p)
+    if p == player then return end
+    if playerConns[p] then return end
+    local conns = {}
+    if p.Character then watchCharacterLifetime(p, p.Character) end
+    table.insert(conns, p.CharacterAdded:Connect(function(char)
+        watchCharacterLifetime(p, char)
+        if chamsEnabled then applyChamsFor(p, char) end
+    end))
+    table.insert(conns, p.CharacterRemoving:Connect(function(char)
+        invalidateCharacter(char)
+        disconnectCharacterLifetime(char)
+    end))
+    table.insert(conns, p:GetPropertyChangedSignal("Team"):Connect(refreshChams))
+    table.insert(conns, p:GetPropertyChangedSignal("TeamColor"):Connect(refreshChams))
+    for _, n in ipairs({ "Team", "Faction", "team", "faction" }) do
+        table.insert(conns, p:GetAttributeChangedSignal(n):Connect(refreshChams))
+    end
+    playerConns[p] = conns
+end
+local function unbindPlayer(p)
+    local conns = playerConns[p]
+    if conns then
+        for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+        playerConns[p] = nil
+    end
+end
+for _, p in ipairs(Players:GetPlayers()) do bindPlayer(p) end
+Players.PlayerAdded:Connect(function(p) bindPlayer(p); refreshChams() end)
+Players.PlayerRemoving:Connect(function(p)
+    local char = p.Character
+    if char then
+        invalidateCharacter(char)
+        disconnectCharacterLifetime(char)
+    end
+    unbindPlayer(p)
+end)
+
+-- Per-NPC faction change hooks: NPC faction attributes are watched when the
+-- NPC is created and its attributes change. This keeps chams/team-check live.
+local npcAttrConns = setmetatable({}, { __mode = "k" })
+local function bindNpcAttrs(m)
+    if npcAttrConns[m] then return end
+    local conns = {}
+    for _, n in ipairs({ "Team", "Faction", "team", "faction" }) do
+        table.insert(conns, m:GetAttributeChangedSignal(n):Connect(refreshChams))
+    end
+    npcAttrConns[m] = conns
+end
+Workspace.DescendantAdded:Connect(function(d)
+    if d:IsA("Model") and isNpcModel(d) then bindNpcAttrs(d) end
+end)
+for m in pairs(npcs) do bindNpcAttrs(m) end
+
+-- ============================================================================
+-- INIT
+-- ============================================================================
+refreshFovVisual()
+updateTeamLabel()
+updateActiveState()
+-- Do NOT call setTeamUI/setChamsUI/setFovUI/setWallUI at init: the toggles
+-- already hold their own initial `state.on`, and calling them would force the
+-- state to `false` and desync visuals. The toggles are initialized false by
+-- construction, which matches the script's starting state.
+refreshChams()
+startChamsWatchdog()
+
+-- ============================================================================
+-- CLEANUP
+-- ============================================================================
+player.CharacterRemoving:Connect(function(char)
+    invalidateCharacter(char)
+    disconnectCharacterLifetime(char)
+    clearTarget()
+    disconnectCharWatchers()
+    refreshEquippedTool()
+end)
+gui.AncestryChanged:Connect(function(_, parent)
+    if not parent then
+        stopLoop(); unbindKeyAction(); clearAllChams(); disconnectCharWatchers()
+        if teamPollConn then teamPollConn:Disconnect(); teamPollConn = nil end
+        if watchConn then watchConn:Disconnect(); watchConn = nil end
+        for p, _ in pairs(playerConns) do unbindPlayer(p) end
+        for char, _ in pairs(characterLifetimeConns) do disconnectCharacterLifetime(char) end
+    end
+end)
+fovGui.AncestryChanged:Connect(function(_, parent)
+    if not parent then
+        stopLoop(); unbindKeyAction(); clearAllChams(); disconnectCharWatchers()
+        if teamPollConn then teamPollConn:Disconnect(); teamPollConn = nil end
+        if watchConn then watchConn:Disconnect(); watchConn = nil end
+        for p, _ in pairs(playerConns) do unbindPlayer(p) end
+        for char, _ in pairs(characterLifetimeConns) do disconnectCharacterLifetime(char) end
+    end
+end)
